@@ -73,14 +73,17 @@ var (
 
 	sMsg = make(chan msg)
 
-	offline = make(chan *websocket.Conn)
+	offline = make(chan *websocket.Conn, 1024)
 
 	chNotify = make(chan int, 1)
 
 	pingMap []interface{}
 
+	roomsMu = sync.RWMutex{}
+
+	pingMu = sync.Mutex{}
+
 	clientMsgLock = sync.Mutex{}
-	clientMsgData = clientMsg // 临时存储 clientMsg 数据
 )
 
 // 定义消息类型
@@ -91,6 +94,10 @@ const msgTypeGetOnlineUser = 4 // 获取用户列表
 const msgTypePrivateChat = 5   // 私聊
 
 const roomCount = 6 // 房间总数
+
+const pongWait = 70 * time.Second
+
+const writeWait = 10 * time.Second
 
 type GoServe struct {
 	ws.ServeInterface
@@ -122,8 +129,15 @@ func Run(gin *gin.Context) {
 
 	defer c.Close()
 	done := make(chan struct{})
+	doneOnce := sync.Once{}
 
-	go read(c, done)
+	c.SetReadDeadline(time.Now().Add(pongWait))
+	c.SetPongHandler(func(string) error {
+		c.SetReadDeadline(time.Now().Add(pongWait))
+		return nil
+	})
+
+	go read(c, done, &doneOnce)
 	go write(done)
 
 	// 等待 done 信号，确保连接断开后 goroutine 能正确退出
@@ -134,14 +148,16 @@ func Run(gin *gin.Context) {
 // HandelOfflineCoon 定时任务清理没有心跳的连接
 func HandelOfflineCoon() {
 
+	pingMu.Lock()
 	objColl := collection.NewObjCollection(pingMap)
+	staleConns := make([]*websocket.Conn, 0)
 	retColl := safe.Safety.Do(func() interface{} {
 		return objColl.Reject(func(obj interface{}, index int) bool {
 			nowTime := time.Now().Unix()
 			timeDiff := nowTime - obj.(pingStorage).Time
 			// log.Println("timeDiff", nowTime, obj.(pingStorage).Time, timeDiff)
 			if timeDiff > 60 { // 超过 60s 没有心跳 主动断开连接
-				offline <- obj.(pingStorage).Conn
+				staleConns = append(staleConns, obj.(pingStorage).Conn)
 				return true
 			}
 			return false
@@ -151,9 +167,17 @@ func HandelOfflineCoon() {
 	interfaces, _ := retColl.ToInterfaces()
 
 	pingMap = interfaces
+	pingMu.Unlock()
+
+	for _, conn := range staleConns {
+		queueOffline(conn)
+	}
 }
 
 func appendPing(c *websocket.Conn) {
+	pingMu.Lock()
+	defer pingMu.Unlock()
+
 	objColl := collection.NewObjCollection(pingMap)
 
 	// 先删除相同的
@@ -181,7 +205,7 @@ func appendPing(c *websocket.Conn) {
 
 }
 
-func read(c *websocket.Conn, done chan<- struct{}) {
+func read(c *websocket.Conn, done chan<- struct{}, doneOnce *sync.Once) {
 
 	defer func() {
 		//捕获read抛出的panic
@@ -195,27 +219,32 @@ func read(c *websocket.Conn, done chan<- struct{}) {
 		_, message, err := c.ReadMessage()
 		//log.Println("client message", string(message), c.RemoteAddr())
 		if err != nil { // 离线通知
-			offline <- c
+			queueOffline(c)
 			log.Println("ReadMessage error1", err)
 			c.Close()
-			close(done)
+			doneOnce.Do(func() {
+				close(done)
+			})
 			return
 		}
 
 		// 处理心跳响应 , heartbeat为与客户端约定的值
 		if string(message) == `heartbeat` {
+			c.SetReadDeadline(time.Now().Add(pongWait))
 			appendPing(c)
-			chNotify <- 1
 			// log.Println("heartbeat pingMap：", pingMap)
-			c.WriteMessage(websocket.TextMessage, []byte(`{"status":0,"data":"heartbeat ok"}`))
-			<-chNotify
+			_ = safeWrite(c, websocket.TextMessage, []byte(`{"status":0,"data":"heartbeat ok"}`))
 			continue
 		}
 
-		json.Unmarshal(message, &clientMsgData)
+		var parsedMsg msg
+		if err := json.Unmarshal(message, &parsedMsg); err != nil {
+			log.Println("json unmarshal error", err)
+			continue
+		}
 
 		clientMsgLock.Lock()
-		clientMsg = clientMsgData
+		clientMsg = parsedMsg
 		// 保存需要使用的字段到局部变量
 		dataUid := clientMsg.Data.Uid
 		status := clientMsg.Status
@@ -237,10 +266,27 @@ func read(c *websocket.Conn, done chan<- struct{}) {
 				}
 			}
 
-			_, serveMsg := formatServeMsgStr(status, c)
+			_, serveMsg := formatServeMsgStr(status, c, parsedMsg)
 			sMsg <- serveMsg
 		}
 	}
+}
+
+func queueOffline(c *websocket.Conn) {
+	select {
+	case offline <- c:
+	default:
+		disconnect(c)
+	}
+}
+
+func safeWrite(conn *websocket.Conn, messageType int, data []byte) error {
+	chNotify <- 1
+	defer func() {
+		<-chNotify
+	}()
+	conn.SetWriteDeadline(time.Now().Add(writeWait))
+	return conn.WriteMessage(messageType, data)
 }
 
 func write(done <-chan struct{}) {
@@ -258,23 +304,19 @@ func write(done <-chan struct{}) {
 		case <-done: // 当 done 通道关闭时，退出 write 函数
 			return
 		case r := <-enterRooms:
-			handleConnClients(r.Conn)
+			handleConnClients(r)
 		case cl := <-sMsg:
 			serveMsgStr, _ := json.Marshal(cl)
 			switch cl.Status {
 			case msgTypeOnline, msgTypeSend:
-				notify(cl.Conn, string(serveMsgStr))
+				notify(cl.Conn, string(serveMsgStr), cl.Data.RoomId)
 			case msgTypeGetOnlineUser:
-				chNotify <- 1
-				cl.Conn.WriteMessage(websocket.TextMessage, serveMsgStr)
-				<-chNotify
+				_ = safeWrite(cl.Conn, websocket.TextMessage, serveMsgStr)
 			case msgTypePrivateChat:
-				chNotify <- 1
-				toC := findToUserCoonClient()
+				toC := findToUserCoonClient(cl.Data.ToUid, cl.Data.RoomId)
 				if toC != nil {
-					toC.(wsClients).Conn.WriteMessage(websocket.TextMessage, serveMsgStr)
+					_ = safeWrite(toC.(wsClients).Conn, websocket.TextMessage, serveMsgStr)
 				}
-				<-chNotify
 			}
 		case o := <-offline:
 			disconnect(o)
@@ -282,25 +324,17 @@ func write(done <-chan struct{}) {
 	}
 }
 
-func handleConnClients(c *websocket.Conn) {
-	// 读取clientMsg需要加锁
-	clientMsgLock.Lock()
-	uid := clientMsg.Data.Uid
-	username := clientMsg.Data.Username
-	avatarId := clientMsg.Data.AvatarId
-	roomId := clientMsg.Data.RoomId
-	clientMsgLock.Unlock()
+func handleConnClients(client wsClients) {
+	roomIdInt, _ := strconv.Atoi(client.RoomId)
 
-	roomIdInt, _ := strconv.Atoi(roomId)
-
+	roomsMu.Lock()
 	objColl := collection.NewObjCollection(rooms[roomIdInt])
+	duplicateConns := make([]*websocket.Conn, 0)
 
 	retColl := safe.Safety.Do(func() interface{} {
 		return objColl.Reject(func(item interface{}, key int) bool {
-			if item.(wsClients).Uid == uid {
-				chNotify <- 1
-				item.(wsClients).Conn.WriteMessage(websocket.TextMessage, []byte(`{"status":-1,"data":[]}`))
-				<-chNotify
+			if item.(wsClients).Uid == client.Uid {
+				duplicateConns = append(duplicateConns, item.(wsClients).Conn)
 				return true
 			}
 			return false
@@ -308,30 +342,25 @@ func handleConnClients(c *websocket.Conn) {
 	}).(collection.ICollection)
 
 	retColl = safe.Safety.Do(func() interface{} {
-		return retColl.Append(wsClients{
-			Conn:       c,
-			RemoteAddr: c.RemoteAddr().String(),
-			Uid:        uid,
-			Username:   username,
-			RoomId:     roomId,
-			AvatarId:   avatarId,
-		})
+		return retColl.Append(client)
 	}).(collection.ICollection)
 
 	interfaces, _ := retColl.ToInterfaces()
 
 	rooms[roomIdInt] = interfaces
+	roomsMu.Unlock()
+
+	for _, conn := range duplicateConns {
+		_ = safeWrite(conn, websocket.TextMessage, []byte(`{"status":-1,"data":[]}`))
+	}
 }
 
 // 获取私聊的用户连接
-func findToUserCoonClient() interface{} {
-	// 读取clientMsg需要加锁
-	clientMsgLock.Lock()
-	toUserUid := clientMsg.Data.ToUid
-	roomId := clientMsg.Data.RoomId
-	clientMsgLock.Unlock()
-
+func findToUserCoonClient(toUserUid string, roomId string) interface{} {
 	roomIdInt, _ := strconv.Atoi(roomId)
+
+	roomsMu.RLock()
+	defer roomsMu.RUnlock()
 
 	assignRoom := rooms[roomIdInt]
 	for _, c := range assignRoom {
@@ -345,66 +374,99 @@ func findToUserCoonClient() interface{} {
 }
 
 // 统一消息发放
-func notify(conn *websocket.Conn, msg string) {
-	chNotify <- 1 // 利用channel阻塞 避免并发去对同一个连接发送消息出现panic: concurrent write to websocket connection这样的异常
-	// 读取clientMsg需要加锁
-	clientMsgLock.Lock()
-	roomId := clientMsg.Data.RoomId
-	clientMsgLock.Unlock()
-
+func notify(conn *websocket.Conn, msg string, roomId string) {
 	roomIdInt, _ := strconv.Atoi(roomId)
+
+	roomsMu.RLock()
 	assignRoom := rooms[roomIdInt]
-	for _, con := range assignRoom {
+	clients := append([]interface{}(nil), assignRoom...)
+	roomsMu.RUnlock()
+
+	for _, con := range clients {
 		if con.(wsClients).RemoteAddr != conn.RemoteAddr().String() {
-			con.(wsClients).Conn.WriteMessage(websocket.TextMessage, []byte(msg))
+			_ = safeWrite(con.(wsClients).Conn, websocket.TextMessage, []byte(msg))
 		}
 	}
-	<-chNotify
 }
 
 // 离线通知
 func disconnect(conn *websocket.Conn) {
+	if conn == nil {
+		return
+	}
+
+	remoteAddr := conn.RemoteAddr().String()
+	disMsg := ""
+	roomClients := make([]interface{}, 0)
+	var matchedConn *websocket.Conn
+
 	// 从 rooms 中移除客户端
-	_, roomIdInt := getRoomId()
+	// 遍历所有房间按 RemoteAddr 找到该连接，避免依赖全局 clientMsg 的房间号（多用户时会被其他消息覆盖）
+	roomsMu.Lock()
+	for roomIdInt := 1; roomIdInt <= roomCount; roomIdInt++ {
+		objColl := collection.NewObjCollection(rooms[roomIdInt])
 
-	objColl := collection.NewObjCollection(rooms[roomIdInt])
+		found := false
 
-	retColl := safe.Safety.Do(func() interface{} {
-		return objColl.Reject(func(item interface{}, key int) bool {
-			if item.(wsClients).RemoteAddr == conn.RemoteAddr().String() {
+		retColl := safe.Safety.Do(func() interface{} {
+			return objColl.Reject(func(item interface{}, key int) bool {
+				if item.(wsClients).RemoteAddr == remoteAddr {
 
-				data := msgData{
-					Username: item.(wsClients).Username,
-					Uid:      item.(wsClients).Uid,
-					Time:     time.Now().UnixNano() / 1e6, // 13位  10位 => now.Unix()
+					found = true
+					matchedConn = item.(wsClients).Conn
+
+					data := msgData{
+						Username: item.(wsClients).Username,
+						Uid:      item.(wsClients).Uid,
+						Time:     time.Now().UnixNano() / 1e6, // 13位  10位 => now.Unix()
+					}
+
+					jsonStrServeMsg := msg{
+						Status: msgTypeOffline,
+						Data:   data,
+					}
+					serveMsgStr, _ := json.Marshal(jsonStrServeMsg)
+
+					disMsg = string(serveMsgStr)
+
+					return true
 				}
+				return false
+			})
+		}).(collection.ICollection)
 
-				jsonStrServeMsg := msg{
-					Status: msgTypeOffline,
-					Data:   data,
-				}
-				serveMsgStr, _ := json.Marshal(jsonStrServeMsg)
+		if !found {
+			continue
+		}
 
-				disMsg := string(serveMsgStr)
+		interfaces, _ := retColl.ToInterfaces()
+		rooms[roomIdInt] = interfaces
+		roomClients = append([]interface{}(nil), interfaces...)
+		break
+	}
+	roomsMu.Unlock()
 
-				item.(wsClients).Conn.Close()
+	if matchedConn != nil {
+		matchedConn.Close()
+	} else {
+		conn.Close()
+	}
 
-				notify(conn, disMsg)
-
-				return true
+	// 通知该房间其他客户端 该用户离线
+	if disMsg != "" {
+		for _, con := range roomClients {
+			if con.(wsClients).RemoteAddr != remoteAddr {
+				_ = safeWrite(con.(wsClients).Conn, websocket.TextMessage, []byte(disMsg))
 			}
-			return false
-		})
-	}).(collection.ICollection)
-
-	interfaces, _ := retColl.ToInterfaces()
-	rooms[roomIdInt] = interfaces
+		}
+	}
 
 	// 从 pingMap 中移除客户端，避免内存泄漏
+	pingMu.Lock()
 	objCollPing := collection.NewObjCollection(pingMap)
 	retCollPing := safe.Safety.Do(func() interface{} {
 		return objCollPing.Reject(func(obj interface{}, index int) bool {
-			if obj.(pingStorage).RemoteAddr == conn.RemoteAddr().String() {
+			if obj.(pingStorage).RemoteAddr == remoteAddr {
 				return true
 			}
 			return false
@@ -413,12 +475,11 @@ func disconnect(conn *websocket.Conn) {
 
 	pingInterfaces, _ := retCollPing.ToInterfaces()
 	pingMap = pingInterfaces
+	pingMu.Unlock()
 }
 
 // 格式化传送给客户端的消息数据
-func formatServeMsgStr(status int, conn *websocket.Conn) ([]byte, msg) {
-	// 读取clientMsg需要加锁
-	clientMsgLock.Lock()
+func formatServeMsgStr(status int, conn *websocket.Conn, clientMsg msg) ([]byte, msg) {
 	// 将需要使用的字段复制到局部变量
 	username := clientMsg.Data.Username
 	uid := clientMsg.Data.Uid
@@ -427,7 +488,6 @@ func formatServeMsgStr(status int, conn *websocket.Conn) ([]byte, msg) {
 	content := clientMsg.Data.Content
 	toUidStr := clientMsg.Data.ToUid
 	imageUrl := clientMsg.Data.ImageUrl
-	clientMsgLock.Unlock()
 
 	roomIdInt, _ := strconv.Atoi(roomId)
 
@@ -475,9 +535,11 @@ func formatServeMsgStr(status int, conn *websocket.Conn) ([]byte, msg) {
 	}
 
 	if status == msgTypeGetOnlineUser {
+		roomsMu.RLock()
 		ro := rooms[roomIdInt]
 		data.Count = len(ro)
-		data.List = ro
+		data.List = append([]interface{}(nil), ro...)
+		roomsMu.RUnlock()
 	}
 
 	jsonStrServeMsg := msg{
@@ -511,5 +573,8 @@ func GetOnlineUserCount() int {
 }
 
 func GetOnlineRoomUserCount(roomId int) int {
+	roomsMu.RLock()
+	defer roomsMu.RUnlock()
+
 	return len(rooms[roomId])
 }

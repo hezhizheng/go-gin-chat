@@ -74,13 +74,18 @@ func Room(c *gin.Context) {
 func PrivateChat(c *gin.Context) {
 
 	roomId := c.Query("room_id")
-	toUid := c.Query("uid")
 
 	userInfo := user_service.GetUserInfo(c)
 
+	toUidInt, err := strconv.Atoi(c.Query("uid"))
+	if err != nil || toUidInt <= 0 {
+		c.Redirect(http.StatusFound, "/home")
+		return
+	}
+
 	uid := strconv.Itoa(int(userInfo["uid"].(uint)))
 
-	msgList := message_service.GetLimitPrivateMsg(uid, toUid, 0)
+	msgList := message_service.GetLimitPrivateMsg(uid, strconv.Itoa(toUidInt), 0)
 
 	c.HTML(http.StatusOK, "private_chat.html", gin.H{
 		"user_info": userInfo,
@@ -116,7 +121,18 @@ func Pagination(c *gin.Context) {
 
 		uid := strconv.Itoa(int(userInfo["uid"].(uint)))
 
-		msgList = message_service.GetLimitPrivateMsg(uid, toUid, offsetInt)
+		toUidInt, err := strconv.Atoi(toUid)
+		if err != nil || toUidInt <= 0 {
+			c.JSON(http.StatusOK, gin.H{
+				"code": 0,
+				"data": map[string]interface{}{
+					"list": msgList,
+				},
+			})
+			return
+		}
+
+		msgList = message_service.GetLimitPrivateMsg(uid, strconv.Itoa(toUidInt), offsetInt)
 	} else {
 		msgList = message_service.GetLimitMsg(roomId, offsetInt)
 	}

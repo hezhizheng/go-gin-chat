@@ -45,7 +45,7 @@ func GetLimitMsg(roomId string,offset int) []map[string]interface{} {
 	ChatDB.Model(&Message{}).
 		Select("messages.*, users.username ,users.avatar_id").
 		Joins("INNER Join users on users.id = messages.user_id").
-		Where("messages.room_id = " + roomId).
+		Where("messages.room_id = ?", roomId).
 		Where("messages.to_user_id = 0").
 		Order("messages.id desc").
 		Offset(offset).
@@ -67,11 +67,8 @@ func GetLimitPrivateMsg(uid, toUId string,offset int) []map[string]interface{} {
 	ChatDB.Model(&Message{}).
 		Select("messages.*, users.username ,users.avatar_id").
 		Joins("INNER Join users on users.id = messages.user_id").
-		Where("(" +
-			"(" + "messages.user_id = " + uid + " and messages.to_user_id=" + toUId + ")" +
-			" or " +
-			"(" + "messages.user_id = " + toUId + " and messages.to_user_id=" + uid + ")" +
-			")").
+		Where("((messages.user_id = ? and messages.to_user_id = ?) or (messages.user_id = ? and messages.to_user_id = ?))",
+			uid, toUId, toUId, uid).
 		Order("messages.id desc").
 		Offset(offset).
 		Limit(100).
